@@ -51,6 +51,14 @@ struct {
     __uint(max_entries, 1 << 22);
 } events SEC(".maps");
 
+/* Admit new calls only while all three hooks are attached. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u64);
+} active SEC(".maps");
+
 enum { RING_FULL, STATE_FULL, INCOMPLETE, LOSS_COUNT };
 
 struct {
@@ -83,6 +91,11 @@ int enter_call(struct trace_event_raw_sys_enter *ctx)
 {
     __u64 pid = bpf_get_current_pid_tgid();
     if ((pid >> 32) != target_tgid)
+        return 0;
+
+    __u32 zero = 0;
+    __u64 *enabled = bpf_map_lookup_elem(&active, &zero);
+    if (!enabled || !*enabled)
         return 0;
 
     __u64 start = bpf_ktime_get_ns();
