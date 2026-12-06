@@ -1,3 +1,5 @@
+require "json"
+
 class Output
   attr_reader :name, :args, :errno, :error
 
@@ -22,12 +24,20 @@ class Output
     "[#{who}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
   end
 
+  def self.task_name(bytes)
+    raw = bytes.byteslice(0, bytes.index("\0") || bytes.bytesize)
+    return nil if raw.empty?
+    raw.force_encoding("UTF-8").scrub.gsub(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/, "\uFFFD")
+  end
+
   def json(session)
     result = @event.noreturn == 1 ? "null" : @event.ret.to_s
     error = @errno.zero? ? "null" : %("#{@error}")
     start_unix = session.unix_ns(@event.start_ns)
     %({"trace_id":"#{session.trace_id}","root_pid":#{session.root_pid},"root_start_ticks":#{session.root_start_ticks},) +
       %("pid":#{@event.pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
+      %("program_name":#{JSON.generate(Output.task_name(@event.program_name))},) +
+      %("thread_name":#{JSON.generate(Output.task_name(@event.thread_name))},) +
       %("start_ns":#{@event.start_ns},"duration_ns":#{@event.duration_ns},) +
       %("start_unix_ns":#{start_unix},"end_unix_ns":#{start_unix + @event.duration_ns},) +
       %("process_start_ticks":#{@event.process_start_ticks},"clock_ticks_per_second":#{ABI::CLOCK_TICKS},) +

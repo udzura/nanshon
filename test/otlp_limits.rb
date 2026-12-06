@@ -10,9 +10,9 @@ class TestSession
   def unix_ns(start) = 1_700_000_000_000_000_000 + start
 end
 
-Event = Struct.new(:pid, :tid, :nr, :start_ns, :ret, :creator_call_start_ns, keyword_init: true) do
+Event = Struct.new(:pid, :tid, :nr, :start_ns, :ret, :creator_call_start_ns, :duration_ns,
+                   :program_name, :thread_name, keyword_init: true) do
   def args = [0xffffffffffffffff, 0, 0, 0, 0, 0]
-  def duration_ns = 1
   def process_start_ticks = pid
   def thread_start_boottime_ns = tid
   def noreturn = 0
@@ -22,8 +22,9 @@ Event = Struct.new(:pid, :tid, :nr, :start_ns, :ret, :creator_call_start_ns, key
   def creator_tid = creator_pid
 end
 
-def event(name, pid, tid, start, ret, creator = 0)
-  Event.new(pid: pid, tid: tid, nr: ABI::CALLS.key(name), start_ns: start, ret: ret, creator_call_start_ns: creator)
+def event(name, pid, tid, start, ret, creator = 0, duration: 1, program: "", thread: "")
+  Event.new(pid: pid, tid: tid, nr: ABI::CALLS.key(name), start_ns: start, ret: ret, creator_call_start_ns: creator,
+            duration_ns: duration, program_name: program, thread_name: thread)
 end
 
 def read_spans(io)
@@ -60,7 +61,11 @@ args = spans[0]["attributes"].find { |a| a["key"] == "nanshon.syscall.args" }
 raise "unsigned register" unless args["value"]["arrayValue"]["values"][0]["stringValue"] == "0xffffffffffffffff"
 io = StringIO.new
 exporter = OtlpJson.new(io)
-exporter.record(event("getpid", 20, 20, 31, 20), session)
+exporter.record(event("getpid", 20, 20, 31, 20, program: "old", thread: "leader"), session)
+renamed = event("getpid", 20, 20, 35, 20, program: "東京\"tool\0tail".b, thread: "io\xff\n\e".b)
+exporter.record(renamed, session)
+# This call started before the rename and completed after it.
+exporter.record(event("getpid", 20, 20, 32, 20, duration: 9, program: "old", thread: "leader"), session)
 exporter.record(event("getpid", 30, 30, 42, 30), session)
 exporter.finish
 spans = read_spans(io)
@@ -69,5 +74,20 @@ raise "filtered parent" unless parent["attributes"].any? { |a| a["key"] == "nans
 raise "parent observation window" unless parent["startTimeUnixNano"] == session.unix_ns(31).to_s &&
                                          parent["endTimeUnixNano"] == session.unix_ns(43).to_s
 children = spans.select { |s| s["parentSpanId"] == parent["spanId"] }
-raise "filtered parent ancestry" unless children.map { |s| s["name"] }.sort == ["process 20", "process 30"]
+task = "東京\"tool"
+thread = "io\uFFFD\uFFFD\uFFFD"
+raise "filtered parent ancestry" unless children.map { |s| s["name"] }.sort == ["process 20 (#{task})", "process 30"]
+raise "unobserved parent name" if parent["attributes"].any? { |a| a["key"] == "process.executable.name" }
+threads = spans.select { |s| s["name"].start_with?("thread ") }
+raise "thread rename" unless threads.map { |s| s["name"] }.sort == ["thread 20 (#{task} / #{thread})", "thread 30"]
+calls = spans.select { |s| s["name"] == "getpid" }
+names = calls.map do |s|
+  kv = s["attributes"].find { |a| a["key"] == "process.executable.name" }
+  kv && kv["value"]["stringValue"]
+end
+raise "name at entry" unless names == ["old", task, "old", nil]
+json = JSON.parse(Output.new(renamed).json(session))
+raise "UTF-8 names" unless json["program_name"] == task && json["thread_name"] == thread
+unknown = JSON.parse(Output.new(event("getpid", 30, 30, 42, 30, program: "\0ignored")).json(session))
+raise "unknown names" unless unknown["program_name"].nil? && unknown["thread_name"].nil?
 puts "nanshon OTLP/JSON limit tests passed"

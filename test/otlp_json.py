@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 from integration import CALLS, CLI, PAYLOAD, trace
-from process_tree import capture_tree
+from process_tree import build_workload, capture_tree, expected_names
 
 
 def attributes(item):
@@ -65,15 +65,21 @@ def check_trace(requests):
     return spans, by_id
 
 
+def thread_label(tid, program, comm):
+    return f"thread {tid} ({program})" if comm == program else f"thread {tid} ({program} / {comm})"
+
+
 def check_syscalls():
     pid, output = trace("--format", "otlp-json", "-e", CALLS)
     spans, by_id = check_trace(map(json.loads, output.splitlines()))
+    program = Path("/proc/self/exe").readlink().name
     calls = [(s, attributes(s)) for s in spans if s["name"] in CALLS.split(",")]
     assert {s["name"] for s, a in calls} == set(CALLS.split(","))
     for span, a in calls:
         parent = by_id[span["parentSpanId"]]
-        assert parent["name"] == f'thread {a["thread.id"]}'
-        assert by_id[parent["parentSpanId"]]["name"] == f"process {pid}"
+        assert a["process.executable.name"] == program and a["thread.name"]
+        assert parent["name"] == thread_label(a["thread.id"], program, attributes(parent)["thread.name"])
+        assert by_id[parent["parentSpanId"]]["name"] == f"process {pid} ({program})"
         assert a["process.pid"] == pid
         args = a["nanshon.syscall.args"]["values"]
         assert len(args) == 6 and all(re.fullmatch(r"0x[0-9a-f]{1,16}", v["stringValue"]) for v in args)
@@ -109,9 +115,17 @@ def check_tree(workload, include_forks):
         pid, tid = marks[label]
         thread = by_id[span["parentSpanId"]]
         process = by_id[thread["parentSpanId"]]
-        assert (thread["name"], process["name"]) == (f"thread {tid}", f"process {pid}")
+        program, comm = expected_names(workload, label)
+        for observed in (span, thread):
+            a = attributes(observed)
+            assert (a["process.executable.name"], a["thread.name"]) == (program, comm), label
+        assert thread["name"] == thread_label(tid, program, comm)
+        latest_program = expected_names(workload, "after-exec")[0] if pid == marks["after-exec"][0] else workload.name
+        assert process["name"] == f"process {pid} ({latest_program})"
+        assert attributes(process)["process.executable.name"] == latest_program
+        assert "thread.name" not in attributes(process)
         if label in ("grandchild", "after-exec"):
-            assert by_id[process["parentSpanId"]]["name"] == f'process {marks["branch"][0]}'
+            assert attributes(by_id[process["parentSpanId"]])["process.pid"] == marks["branch"][0]
         if label not in creators:
             assert "links" not in thread and "nanshon.creator.tid" not in attributes(thread)
             continue
@@ -145,7 +159,12 @@ def check_stream_and_stop():
             tail, stats = tracer.communicate(timeout=5)
             assert tracer.returncode == 0 and b"ring_lost=0" in stats
             spans, _ = check_trace(map(json.loads, (first + tail).splitlines()))
-            assert [s["name"] for s in spans] == ["write", f"thread {os.getpid()}", f"process {os.getpid()}", "nanshon capture"]
+            pid = os.getpid()
+            program = Path("/proc/self/exe").readlink().name
+            comm = Path("/proc/thread-self/comm").read_text().removesuffix("\n")
+            assert [s["name"] for s in spans] == [
+                "write", thread_label(pid, program, comm), f"process {pid} ({program})", "nanshon capture"
+            ]
         finally:
             if tracer.poll() is None:
                 tracer.kill()
@@ -155,8 +174,7 @@ def main():
     check_syscalls()
     check_stream_and_stop()
     with tempfile.TemporaryDirectory() as directory:
-        workload = Path(directory) / "tree"
-        subprocess.run(["cc", "-pthread", "-O2", "test/tree_workload.c", "-o", workload], check=True)
+        workload = build_workload(directory)
         check_tree(workload, include_forks=True)
         check_tree(workload, include_forks=False)
     for args, message in [(["--json", "--otlp-json"], b"conflicting output formats"),

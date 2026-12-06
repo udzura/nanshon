@@ -17,7 +17,29 @@ struct signal_struct {
     struct { int counter; } live;
 } __attribute__((preserve_access_index));
 
+/* Basename of the executable backing the current address space. */
+struct qstr {
+    const unsigned char *name;
+} __attribute__((preserve_access_index));
+
+struct dentry {
+    struct qstr d_name;
+} __attribute__((preserve_access_index));
+
+struct path {
+    struct dentry *dentry;
+} __attribute__((preserve_access_index));
+
+struct file {
+    struct path f_path;
+} __attribute__((preserve_access_index));
+
+struct mm_struct {
+    struct file *exe_file;
+} __attribute__((preserve_access_index));
+
 struct task_struct {
+    struct mm_struct *mm;
     struct signal_struct *signal;
     struct task_struct *group_leader;
     int tgid;
@@ -28,6 +50,7 @@ const volatile __u32 target_tgid;
 const volatile __u32 follow_forks;
 const volatile __u32 collector_tgid;
 const volatile __u32 filter_names;
+const volatile __u32 include_task_names;
 const volatile __u32 failed_only;
 const volatile __u32 min_us;
 
@@ -61,6 +84,8 @@ struct syscall_record {
     __u8 unreadable;
     __u8 noreturn;
     __u8 data[256];
+    char program_name[32];
+    char thread_name[16];
 };
 
 /* Task identity survives a non-leader thread changing TID during exec. */
@@ -234,6 +259,13 @@ int enter_call(struct trace_event_raw_sys_enter *ctx)
         .creator_call_start_ns = origin->creator_call_start_ns,
         .thread_start_boottime_ns = BPF_CORE_READ((struct task_struct *)task, start_boottime),
     };
+    if (include_task_names) {
+        const unsigned char *name = BPF_CORE_READ((struct task_struct *)task, mm, exe_file,
+                                                  f_path.dentry, d_name.name);
+        if (name && bpf_probe_read_kernel_str(record.program_name, sizeof(record.program_name), name) < 0)
+            record.program_name[0] = '\0';
+        bpf_get_current_comm(record.thread_name, sizeof(record.thread_name));
+    }
 #pragma unroll
     for (int i = 0; i < 6; i++)
         record.args[i] = ctx->args[i];

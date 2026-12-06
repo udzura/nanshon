@@ -14,7 +14,9 @@ class OtlpJson
       @creator_span_id = nil
     end
 
-    def observe(first, last)
+    def observe(first, last, event = nil)
+      # A blocking call can arrive after a later entry has observed an exec or rename.
+      @event = event if event && event.start_ns > @event.start_ns
       @first = first if first < @first
       @last = last if last > @last
     end
@@ -93,7 +95,11 @@ class OtlpJson
       attrs << integer("nanshon.creator.tid", e.creator_tid)
       attrs << integer("nanshon.creator.syscall_start_ns", e.creator_call_start_ns) unless e.creator_call_start_ns.zero?
     end
-    emit("thread #{e.tid}", group.id, process.id, group.first, group.last, attrs, link: group.creator_span_id)
+    program = Output.task_name(e.program_name)
+    thread = Output.task_name(e.thread_name)
+    add_names(attrs, program, thread)
+    emit(task_label("thread #{e.tid}", program, thread), group.id, process.id,
+         group.first, group.last, attrs, link: group.creator_span_id)
   end
 
   # A filtered parent may be known only from records emitted by its children.
@@ -123,7 +129,19 @@ class OtlpJson
       attrs << integer("process.parent_pid", e.parent_pid)
       attrs << integer("nanshon.parent.start_ticks", e.parent_start_ticks)
     end
-    emit("process #{e.pid}", group.id, parent.id, group.first, group.last, attrs)
+    program = Output.task_name(e.program_name)
+    add_names(attrs, program)
+    emit(task_label("process #{e.pid}", program), group.id, parent.id, group.first, group.last, attrs)
+  end
+
+  def add_names(attrs, program, thread = nil)
+    attrs << attribute("process.executable.name", "stringValue", program) if program
+    attrs << attribute("thread.name", "stringValue", thread) if thread
+  end
+
+  def task_label(label, program, thread = nil)
+    names = [program, thread].compact.uniq
+    names.empty? ? label : "#{label} (#{names.join(' / ')})"
   end
 
   def span_id
@@ -140,7 +158,7 @@ class OtlpJson
   def observe(groups, key, event, first, last)
     group = groups[key]
     if group
-      group.observe(first, last)
+      group.observe(first, last, event)
     elsif groups.size < @group_limit
       group = Group.new(span_id, event, first, last)
       groups[key] = group
@@ -185,6 +203,7 @@ class OtlpJson
              integer("nanshon.thread.start_boottime_ns", e.thread_start_boottime_ns),
              integer("nanshon.syscall.number", e.nr), integer("nanshon.syscall.start_ns", e.start_ns),
              attribute("nanshon.syscall.args", "arrayValue", {"values" => registers})]
+    add_names(attrs, Output.task_name(e.program_name), Output.task_name(e.thread_name))
     if e.noreturn == 1
       attrs << attribute("nanshon.syscall.noreturn", "boolValue", true)
     else
