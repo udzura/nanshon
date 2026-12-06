@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -30,6 +31,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
     tracer = None
     try:
         wait_for_bootstrap(root.stdout)
+        wall_before = time.time_ns()
         tracer = subprocess.Popen([CLI, "-p", str(root.pid), "--json", *flags],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert select.select([tracer.stderr], [], [], 10)[0], "attach timed out"
@@ -49,7 +51,8 @@ def run_tree(workload, flags, *, follow, quiet=False):
         os.close(tail_w)
         tail_w = -1
         output, stats = tracer.communicate(timeout=10)
-        assert tracer.returncode == 0 and b"tree_lost=0" in stats, stats
+        wall_after = time.time_ns()
+        assert tracer.returncode == 0 and b"ring_lost=0 state_lost=0 incomplete=0 tree_lost=0" in stats, stats
         marks = {}
         for line in root.stdout.read().decode().splitlines():
             label, pid, tid = line.split()
@@ -66,6 +69,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
         assert marks["worker"][0] == root.pid and marks["worker"][1] != root.pid
         assert marks["grandchild"][0] == marks["exec-thread"][0] == marks["after-exec"][0]
         assert marks["exec-thread"][1] != marks["after-exec"][1]
+        check_session(rows, interesting["root"], wall_before, wall_after)
         return interesting, rows
     finally:
         if tracer and tracer.poll() is None:
@@ -82,12 +86,66 @@ def run_tree(workload, flags, *, follow, quiet=False):
                 os.close(fd)
 
 
+def check_session(rows, root, wall_before, wall_after):
+    assert re.fullmatch(r"[0-9a-f]{32}", root["trace_id"]) and int(root["trace_id"], 16)
+    epoch_offset = root["start_unix_ns"] - root["start_ns"]
+    for row in rows:
+        assert row["trace_id"] == root["trace_id"]
+        assert (row["root_pid"], row["root_start_ticks"]) == (root["pid"], root["process_start_ticks"])
+        assert row["start_unix_ns"] - row["start_ns"] == epoch_offset
+        assert wall_before <= row["start_unix_ns"] <= row["end_unix_ns"] <= wall_after
+        assert row["end_unix_ns"] - row["start_unix_ns"] == row["duration_ns"]
+        assert row["clock_ticks_per_second"] == os.sysconf("SC_CLK_TCK")
+        assert row["thread_start_boottime_ns"] > 0 and row["process_start_ticks"] > 0
+
+
+def check_lineage(marks, rows, *, forks_selected):
+    def process(label):
+        r = marks[label]
+        return {"pid": r["pid"], "start_ticks": r["process_start_ticks"]}
+
+    assert marks["root"]["parent_process"] is marks["worker"]["parent_process"] is None
+    assert process("root") == process("worker")
+    parents = {"existing-child": "root", "existing-grandchild": "existing-child",
+               "short": "worker", "spawned": "worker", "branch": "root",
+               "grandchild": "branch", "exec-thread": "branch", "after-exec": "branch"}
+    for label, parent in parents.items():
+        assert marks[label]["parent_process"] == process(parent), label
+
+    # New threads inherit process ancestry, but have their own creating syscall.
+    started_by = {"short": "worker", "spawned": "worker", "branch": "root",
+                  "grandchild": "branch", "exec-thread": "grandchild", "after-exec": "grandchild"}
+    calls = {(r["pid"], r["tid"], r["start_ns"]): r for r in rows}
+    assert len(calls) == len(rows)
+    for label, row in marks.items():
+        creator = row["creator"]
+        if label not in started_by:
+            assert creator is None, label
+            continue
+        parent = marks[started_by[label]]
+        assert (creator["pid"], creator["tid"]) == (parent["pid"], parent["tid"]), label
+        start = creator["syscall_start_ns"]
+        if forks_selected:
+            cause = calls[(creator["pid"], creator["tid"], start)]
+            assert cause["syscall"] in {"fork", "vfork", "clone", "clone3"} and start <= row["start_ns"]
+        else:
+            assert start is None
+    assert process("exec-thread") == process("grandchild") == process("after-exec")
+    assert marks["after-exec"]["creator"] == marks["exec-thread"]["creator"]
+    assert any(r["syscall"] == "execve" and r["tid"] == marks["exec-thread"]["tid"] for r in rows)
+    assert {r["pid"] for r in rows} == {r["pid"] for r in marks.values()}
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         workload = Path(directory) / "tree_workload"
         subprocess.run(["cc", "-pthread", "-O2", "test/tree_workload.c", "-o", workload], check=True)
-        run_tree(workload, ["-e", "write"], follow=False)
-        run_tree(workload, ["-f", "-e", "write,execve"], follow=True)
+        single, _ = run_tree(workload, ["-e", "write"], follow=False)
+        filtered, rows = run_tree(workload, ["-f", "-e", "write,execve"], follow=True)
+        check_lineage(filtered, rows, forks_selected=False)
+        full, rows = run_tree(workload, ["-f"], follow=True)
+        check_lineage(full, rows, forks_selected=True)
+        assert len({m["root"]["trace_id"] for m in (single, filtered, full)}) == 3
         run_tree(workload, ["--follow", "-e", "close", "--failed-only", "--min-duration", "1s"],
                  follow=True, quiet=True)
     print("nanshon process-tree tests passed")

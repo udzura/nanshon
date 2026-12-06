@@ -32,10 +32,12 @@ const volatile __u32 failed_only;
 const volatile __u32 min_us;
 
 /* A bootstrap identity matches /proc/PID/stat; origin is fixed on admission. */
-struct process_origin {
+struct task_origin {
     __u64 start_ticks;
     __u64 parent_start_ticks;
+    __u64 creator_call_start_ns;
     __u32 parent_pid;
+    __u32 creator_pid;
     __u32 creator_tid;
 };
 
@@ -46,11 +48,13 @@ struct syscall_record {
     __u64 process_start_ticks;
     __u64 parent_start_ticks;
     __u64 thread_start_boottime_ns;
+    __u64 creator_call_start_ns;
     __s64 ret;
     __u32 pid;
-    __u32 parent_pid;
-    __u32 creator_tid;
     __u32 tid;
+    __u32 parent_pid;
+    __u32 creator_pid;
+    __u32 creator_tid;
     __u32 nr;
     __u32 captured;
     __u8 truncated;
@@ -84,7 +88,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 8192);
     __type(key, __u32);
-    __type(value, struct process_origin);
+    __type(value, struct task_origin);
 } seeds SEC(".maps");
 
 /* Forked tasks are registered before wakeup and removed at sched_process_exit. */
@@ -92,7 +96,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 32768);
     __type(key, __u64);
-    __type(value, struct process_origin);
+    __type(value, struct task_origin);
 } members SEC(".maps");
 
 struct {
@@ -134,17 +138,17 @@ static __always_inline __u64 trace_mode(void)
     return enabled ? *enabled : STOPPED;
 }
 
-static __always_inline struct process_origin *origin_for(__u64 task, __u32 pid)
+static __always_inline struct task_origin *origin_for(__u64 task, __u32 pid)
 {
     if (follow_forks) {
-        struct process_origin *member = bpf_map_lookup_elem(&members, &task);
+        struct task_origin *member = bpf_map_lookup_elem(&members, &task);
         if (member)
             return member;
     } else if (pid != target_tgid) {
         return 0;
     }
 
-    struct process_origin *seed = bpf_map_lookup_elem(&seeds, &pid);
+    struct task_origin *seed = bpf_map_lookup_elem(&seeds, &pid);
     if (!seed)
         return 0;
     __u64 birth = BPF_CORE_READ((struct task_struct *)task, group_leader, start_boottime);
@@ -158,7 +162,8 @@ int follow_child(struct bpf_raw_tracepoint_args *ctx)
         return 0;
     __u64 pid_tid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tid >> 32;
-    struct process_origin *parent = origin_for(ctx->args[0], pid);
+    __u64 parent_key = ctx->args[0];
+    struct task_origin *parent = origin_for(parent_key, pid);
     if (!parent || trace_mode() == STOPPED)
         return 0;
 
@@ -168,13 +173,18 @@ int follow_child(struct bpf_raw_tracepoint_args *ctx)
     if (child_pid == collector_tgid)
         return 0;
 
-    struct process_origin origin = *parent;
+    struct task_origin origin = *parent;
     if (child_pid != pid) {
         origin.start_ticks = BPF_CORE_READ(child, start_boottime) / NS_PER_CLOCK_TICK;
         origin.parent_start_ticks = parent->start_ticks;
         origin.parent_pid = pid;
-        origin.creator_tid = (__u32)pid_tid;
     }
+    /* This link survives vfork/exec and delivery of the child before the
+     * creator's syscall returns. Record it even if that return is filtered. */
+    struct syscall_record *creator = bpf_map_lookup_elem(&inflight, &parent_key);
+    origin.creator_call_start_ns = creator ? creator->start_ns : 0;
+    origin.creator_pid = pid;
+    origin.creator_tid = (__u32)pid_tid;
 
     __u32 zero = 0;
     __u64 *live = bpf_map_lookup_elem(&live_tasks, &zero);
@@ -202,7 +212,7 @@ int enter_call(struct trace_event_raw_sys_enter *ctx)
     __u64 pid_tid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tid >> 32;
     __u64 task = bpf_get_current_task();
-    struct process_origin *origin = origin_for(task, pid);
+    struct task_origin *origin = origin_for(task, pid);
     if (!origin || trace_mode() != CAPTURING)
         return 0;
 
@@ -220,7 +230,8 @@ int enter_call(struct trace_event_raw_sys_enter *ctx)
         .start_ns = start, .pid = pid, .tid = (__u32)pid_tid, .nr = nr,
         .process_start_ticks = origin->start_ticks,
         .parent_pid = origin->parent_pid, .parent_start_ticks = origin->parent_start_ticks,
-        .creator_tid = origin->creator_tid,
+        .creator_pid = origin->creator_pid, .creator_tid = origin->creator_tid,
+        .creator_call_start_ns = origin->creator_call_start_ns,
         .thread_start_boottime_ns = BPF_CORE_READ((struct task_struct *)task, start_boottime),
     };
 #pragma unroll

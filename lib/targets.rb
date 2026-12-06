@@ -36,7 +36,7 @@ class SeedProcess
       stat = File.read("/proc/#{pid}/stat")
       fields = stat[(stat.rindex(")") + 2)..-1].split
       return nil if parent && fields[1].to_i != parent.pid
-      origin = Nanshon::ProcessOrigin.new(start_ticks: fields[19].to_i,
+      origin = Nanshon::TaskOrigin.new(start_ticks: fields[19].to_i,
         parent_pid: parent ? parent.pid : 0,
         parent_start_ticks: parent ? parent.origin.start_ticks : 0)
       seed = new(pid, fd, origin)
@@ -78,22 +78,24 @@ class SeedProcess
 end
 
 class TraceTargets
+  attr_reader :root
+
   def initialize(pid)
     root = SeedProcess.pin(pid, nil)
     raise "PID #{pid} has exited" unless root
+    @root = root
     @seeds = [root]
     @remaining = 1
   end
 
   def enroll(maps, follow)
-    root = @seeds.first
     if follow && !File.file?("/proc/self/task/#{Process.pid}/children")
       raise "--follow needs procfs task children (CONFIG_PROC_CHILDREN)"
     end
     maps.active[0] = 2 # DISCOVERING
-    maps.seeds[root.pid] = root.origin
+    maps.seeds[@root.pid] = @root.origin
     if follow
-      seen = {root.pid => true, Process.pid => true}
+      seen = {@root.pid => true, Process.pid => true}
       index = 0
       while index < @seeds.size && !yield
         parent = @seeds[index]
