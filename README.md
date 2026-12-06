@@ -1,6 +1,6 @@
 # nanshon
 
-Trace system calls from a running Linux process and its threads. The BPF program matches entry and exit per task and filters calls before sending completed records to Ruby. The CLI uses [Melocore v0.3.0](https://github.com/udzura/melocore/releases/tag/v0.3.0).
+Trace system calls from a running Linux process and its threads. Add `-f` to follow its descendants, including children that outlive the process you attach to. The BPF program matches entry and exit per task and filters calls before sending completed records to Ruby. The CLI uses [Melocore v0.3.0](https://github.com/udzura/melocore/releases/tag/v0.3.0).
 
 ## Build
 
@@ -11,7 +11,7 @@ make
 sudo ./build/bin/nanshon -p 1234
 ```
 
-`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. The build targets native arm64 and x86-64, with live tests on arm64. Use the host PID namespace and the process ID (TGID).
+`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. The build targets native arm64 and x86-64, with live tests on arm64. Run in the host PID and time namespaces, with the host procfs mounted at `/proc`. Pass a process ID (TGID).
 
 ## Filter and format
 
@@ -19,14 +19,16 @@ sudo ./build/bin/nanshon -p 1234
 sudo ./build/bin/nanshon -p 1234 -e openat,read,write,close
 sudo ./build/bin/nanshon -p 1234 -e trace=read,write --min-duration 10ms
 sudo ./build/bin/nanshon -p 1234 --failed-only --json > failures.jsonl
+sudo ./build/bin/nanshon -f -p 1234 -e openat,execve --json > tree.jsonl
 ```
 
+- `-f`, `--follow` or `--follow-forks` includes descendants visible at attach and follows new processes and threads created by any traced task. The default traces the specified process and its threads.
 - `-e` accepts comma-separated syscall names and can be repeated. The default includes all calls.
 - `--min-duration` accepts a nonnegative integer in `us`, `ms` or `s`. A bare number means milliseconds. The threshold is inclusive.
 - `--failed-only` or `-Z` keeps raw kernel returns from -4095 through -1. All filters apply together.
 - `--json` or `--jsonl` writes one JSON object per line. Status and loss counts go to stderr.
 
-Text output includes the TID, arguments, result and elapsed seconds.
+Text output includes the TID, arguments, result and elapsed seconds. With `-f` each line starts with `[PID/TID]`.
 
 ```text
 [1234] openat(AT_FDCWD, "/tmp/missing", O_RDONLY) = -1 ENOENT <0.000015270>
@@ -34,14 +36,16 @@ Text output includes the TID, arguments, result and elapsed seconds.
 
 `openat` shows the path, directory FD, flags and creation mode when applicable. `write` previews the requested bytes at entry. `read` previews the bytes returned at exit. `close` shows the FD. Other calls show six raw register values. Numbers absent from the build headers appear as `sys_NUMBER`.
 
-JSON includes `pid`, `tid`, `syscall`, `nr`, six unsigned `args`, the signed kernel `ret`, `errno`, `errno_name`, monotonic `start_ns` and `duration_ns`. The four decoded calls include named arguments. `exit` and `exit_group` end at task exit and have a null return. JSON readers need 64-bit integer precision to preserve raw register values.
+JSON includes `pid`, `tid`, `syscall`, `nr`, six unsigned `args`, the signed kernel `ret`, `errno`, `errno_name`, monotonic `start_ns` and `duration_ns`. `pid` and `tid` identify the caller at syscall entry. All records from one attach share a `trace_id` and carry the root identity, process ancestry, task creation information when observed, and Unix timestamps. The four decoded calls include named arguments. `exit` and `exit_group` end at task exit and have a null return. JSON readers need 64-bit integer precision to preserve raw register values. [JSON field reference and span mapping](docs/process-tree.md#syscall-records).
 
 Paths are limited to 255 bytes and buffers to 256 bytes. A path that fills the preview is marked as potentially truncated. JSON uses `truncated` and `unreadable` flags. Each character in `path` or `data` represents one byte, including NUL and invalid UTF-8. In Python, `row["data"].encode("latin1")` recovers the original preview.
 
 ## Lifecycle and limits
 
-Tracing stops on process exit, Ctrl-C or SIGTERM. The CLI drains queued records and reports ring buffer drops (`ring_lost`), failed entry storage (`state_lost`) and entries with a missing or mismatched exit (`incomplete`). Calls already running at attach or still blocked at detach may be absent. Durations include blocking time. Child processes and compatibility ABIs are outside the current scope.
+In the default mode, tracing stops when the target process exits. With `-f`, it continues until the last tracked thread of the last tracked process exits. Ctrl-C or SIGTERM stops either mode and leaves the workload running. At shutdown the CLI drains queued records and reports `ring_lost` (ring buffer drops), `state_lost` (failed syscall entry storage), `incomplete` (missing or mismatched exits) and `tree_lost` (failed task registrations). A failed registration can leave a subtree unobserved.
 
-`melocore.toml` keeps the per-task `inflight` map private to BPF and binds the `events` ring buffer to `struct syscall_record`. Ruby reads the generated fields through `.typed`.
+Attach observes a running system. An existing child can exit or be reparented before discovery. Calls already running at attach or still blocked at detach may be absent. Durations include blocking time. Only the native syscall ABI is decoded. [Tracking algorithm, clock semantics and limits](docs/process-tree.md).
 
-Run `make test` to build and exercise the CLI against live processes, overlapping reads, binary data, failures, signals and a forced ring buffer overflow.
+`melocore.toml` keeps the per-task `inflight` and `members` maps private to BPF and binds the `events` ring buffer to `struct syscall_record`. Ruby reads the generated fields through `.typed`.
+
+Run `make test` to build and trace live workloads. It covers overlapping reads, binary data, failures, signals, descendant and thread lifetimes, creator correlation, and forced ring buffer overflows.
