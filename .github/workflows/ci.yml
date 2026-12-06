@@ -4,7 +4,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build and upload (leave blank for CI only)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -12,6 +19,7 @@ permissions:
 env:
   SPINEL_VERSION: "2026.11.29"
   SPINEL_SHA256: f596b6ffeac0dc0bca79830288774e0faa8102af7b8bb9723055ecb3c0647f8f
+  RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
   CLANG: /usr/bin/clang
 
 jobs:
@@ -30,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
           persist-credentials: false
 
       - name: Install build dependencies
@@ -79,3 +88,36 @@ jobs:
           uname -srmo
           ls -l /sys/kernel/btf/vmlinux
           make test
+
+      - name: Prepare release binary
+        if: env.RELEASE_TAG != ''
+        run: install -m 755 build/bin/nanshon "nanshon-linux-${{ matrix.arch }}"
+
+      - name: Stage tested binary
+        if: env.RELEASE_TAG != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nanshon-linux-${{ matrix.arch }}
+          path: nanshon-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    name: Attach binaries to release
+    needs: test
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: nanshon-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Upload binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" \
+            dist/nanshon-linux-x86-64 dist/nanshon-linux-arm64
