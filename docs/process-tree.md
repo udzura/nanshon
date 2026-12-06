@@ -22,7 +22,7 @@ The current capacities are 8,192 seed groups, 32,768 tracked forked tasks, 8,192
 
 ## Syscall records
 
-`Tracer#each_syscall` yields a typed `Nanshon::SyscallRecord` and its `TraceSession`. Exporters can consume this pair directly. Text and JSON Lines are two consumers of the same observations.
+`Tracer#each_syscall` yields a typed `Nanshon::SyscallRecord` and its `TraceSession`. The text, nanshon JSON Lines and OTLP/JSON outputs consume this same pair.
 
 | JSON fields | Meaning |
 | --- | --- |
@@ -39,7 +39,22 @@ For example, a worker with PID 4100 and TID 4107 calls `clone` at monotonic time
 
 ## Mapping to OpenTelemetry
 
-A syscall provides a span name, a start, an end and typed attributes. A future OTLP exporter can reuse the session trace ID and assign each observation a nonzero 8-byte span ID. A process-level span could supply a shared parent if the exporter creates one. A link can express the observed relationship to the syscall that created a task even when the intervals do not nest. Resolve these links through the observation keys above and bound any cache used for late matches. Leave unresolved links absent. The trace ID describes one nanshon session. Correlation with an application's distributed trace would require its propagated context. [OpenTelemetry Trace API](https://opentelemetry.io/docs/specs/otel/trace/api/#spancontext) and [OTLP span fields](https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/trace/v1/trace.proto).
+Use `--otlp-json` or `--format otlp-json` for a UTF-8 JSON Lines stream. Each line contains `resourceSpans → scopeSpans → spans` and can be submitted as one OTLP/HTTP `ExportTraceServiceRequest`. The resource has `service.name=nanshon` and the instrumentation scope is `nanshon`. All spans in one attach use the session trace ID and have individual nonzero 8-byte span IDs. A capture with zero matching syscalls produces an empty stream. [OTLP file encoding](https://opentelemetry.io/docs/specs/otel/protocol/file-exporter/#json-file-serialization) and [OTLP JSON encoding](https://opentelemetry.io/docs/specs/otlp/#json-protobuf-encoding).
+
+| Span | Parent and duration |
+| --- | --- |
+| `nanshon capture` | Root for the observed interval, from the earliest exported syscall entry to the latest exit. |
+| `process PID` | Child of its known parent process, or of the capture when parent information or group capacity is unavailable. Carries the process birth ticks and any known parent identity. |
+| `thread TID` | Child of its process. Uses the TID, boot-time start and available creator identity at syscall entry. A non-leader exec can take over the former leader's TID and start time. |
+| Syscall name | Child of its calling thread. Start and end are the session's Unix-nanosecond conversions of the actual entry and exit. A negative kernel error return sets status code 2 and `error.type`. Other results leave status unset. |
+
+Process and thread durations cover their own observed syscalls. If a child identifies a parent whose calls were all filtered or absent, a process span marked `nanshon.context_only=true` covers the observed intervals of its direct children. A child can outlive its parent. Group spans are emitted after the ring is drained, so a streaming consumer can receive children before parents. The trace represents one nanshon session. Correlation with an application's distributed trace requires the application's propagated context.
+
+A thread span carries a link to the observed `fork`, `vfork`, `clone` or `clone3` syscall that created its task. The exporter matches the creator PID, TID and monotonic syscall start in either delivery order. It retains the 4,096 most recent successful creation calls for children first observed later. A resolved link stays with the thread. If a creating call was filtered, lost or already evicted before the child was observed, the thread keeps the available creator attributes and omits the link. [OpenTelemetry span links](https://opentelemetry.io/docs/specs/otel/trace/api/#link).
+
+Syscall attributes include `process.pid`, `thread.id`, birth times, the syscall number, its monotonic start, six registers and a signed return when present. Registers are hex strings and read/write byte counts are unsigned decimal strings so all unsigned 64-bit values survive transport. OTLP `intValue` and Unix timestamps are decimal strings. Path and buffer previews use base64 `bytesValue`, including arbitrary binary data. An unreadable preview omits the bytes and sets `nanshon.syscall.unreadable`. A no-return syscall sets `nanshon.syscall.noreturn`.
+
+Per capture the exporter keeps summaries for up to 8,192 observed processes and 8,192 observed threads. A syscall whose thread exceeds the limit attaches to the available process span or directly to the capture. It still carries the caller's IDs and timing. The capture attribute `nanshon.ungrouped_syscalls` counts these fallbacks. Completed syscall payloads are written immediately.
 
 `TraceSession` samples realtime between two host monotonic readings at attach and uses their midpoint to estimate a single clock offset. Convert the start once and add the kernel duration to get the end. Wall-clock adjustments or system suspend during a long session can shift the estimate. Keep the raw monotonic timestamps for duration and causal correlation. Process birth times use a boot-time clock that includes suspend and serve as identities.
 
