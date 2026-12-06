@@ -58,7 +58,7 @@ Configure the receiver with the OTLP HTTP protocol enabled. Long captures can be
 
 ## Lifecycle and limits
 
-In the default mode, tracing stops when the target process exits. With `-f`, it continues until the last tracked thread of the last tracked process exits. Ctrl-C or SIGTERM stops either mode and leaves the workload running. At shutdown the CLI drains queued records and reports `ring_lost` (ring buffer drops), `state_lost` (failed syscall entry storage), `incomplete` (missing or mismatched exits) and `tree_lost` (failed task registrations). A failed registration can leave a subtree unobserved.
+In the default mode, tracing stops when the target process exits. With `-f`, it continues until the last tracked thread of the last tracked process exits. Ctrl-C or SIGTERM stops either mode and leaves the workload running. At shutdown the CLI drains queued records and reports `ring_lost` (ring buffer drops), `state_lost` (failed syscall entry storage), `incomplete` (unreadable argument registers or missing or mismatched exits) and `tree_lost` (failed task registrations). A failed registration can leave a subtree unobserved.
 
 Attach observes a running system. An existing child can exit or be reparented before discovery. Calls already running at attach or still blocked at detach may be absent. Durations include blocking time. Only the native syscall ABI is decoded. [Tracking algorithm, clock semantics and limits](docs/process-tree.md).
 
