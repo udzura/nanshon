@@ -20,7 +20,7 @@ def wait_for_bootstrap(stream):
         expected.remove(stream.readline().decode().split()[0])
 
 
-def run_tree(workload, flags, *, follow, quiet=False):
+def capture_tree(workload, flags, *, follow, output_format):
     start_r, start_w = os.pipe()
     tail_r, tail_w = os.pipe()
     root = subprocess.Popen([workload, str(start_r), str(tail_r)],
@@ -32,7 +32,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
     try:
         wait_for_bootstrap(root.stdout)
         wall_before = time.time_ns()
-        tracer = subprocess.Popen([CLI, "-p", str(root.pid), "--json", *flags],
+        tracer = subprocess.Popen([CLI, "-p", str(root.pid), output_format, *flags],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert select.select([tracer.stderr], [], [], 10)[0], "attach timed out"
         ready = tracer.stderr.readline()
@@ -58,19 +58,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
             label, pid, tid = line.split()
             marks[label] = (int(pid), int(tid))
         rows = [json.loads(line) for line in output.splitlines()]
-        if quiet:
-            assert not rows
-            return
-        interesting = {r["data"].split()[0]: r for r in rows if r["syscall"] == "write"}
-        expected = set(marks) if follow else {"root", "worker"}
-        assert set(interesting) == expected, (interesting.keys(), expected)
-        for label, row in interesting.items():
-            assert (row["pid"], row["tid"]) == marks[label], (label, row)
-        assert marks["worker"][0] == root.pid and marks["worker"][1] != root.pid
-        assert marks["grandchild"][0] == marks["exec-thread"][0] == marks["after-exec"][0]
-        assert marks["exec-thread"][1] != marks["after-exec"][1]
-        check_session(rows, interesting["root"], wall_before, wall_after)
-        return interesting, rows
+        return marks, rows, wall_before, wall_after
     finally:
         if tracer and tracer.poll() is None:
             tracer.kill()
@@ -84,6 +72,24 @@ def run_tree(workload, flags, *, follow, quiet=False):
         for fd in (start_w, tail_w):
             if fd >= 0:
                 os.close(fd)
+
+
+def run_tree(workload, flags, *, follow, quiet=False):
+    marks, rows, wall_before, wall_after = capture_tree(workload, flags, follow=follow, output_format="--json")
+    if quiet:
+        assert not rows
+        return
+    interesting = {r["data"].split()[0]: r for r in rows if r["syscall"] == "write"}
+    expected = set(marks) if follow else {"root", "worker"}
+    assert set(interesting) == expected, (interesting.keys(), expected)
+    for label, row in interesting.items():
+        assert (row["pid"], row["tid"]) == marks[label], (label, row)
+    root_pid = marks["root"][0]
+    assert marks["worker"][0] == root_pid and marks["worker"][1] != root_pid
+    assert marks["grandchild"][0] == marks["exec-thread"][0] == marks["after-exec"][0]
+    assert marks["exec-thread"][1] != marks["after-exec"][1]
+    check_session(rows, interesting["root"], wall_before, wall_after)
+    return interesting, rows
 
 
 def check_session(rows, root, wall_before, wall_after):
@@ -109,13 +115,13 @@ def check_lineage(marks, rows, *, forks_selected):
     assert process("surviving-thread") == process("existing-child")
     parents = {"existing-child": "root", "existing-grandchild": "existing-child",
                "surviving-thread": "root", "after-leader": "existing-child",
-               "short": "worker", "spawned": "worker", "branch": "root",
+               "short": "worker", "spawned": "worker", "vfork-child": "worker", "branch": "root",
                "grandchild": "branch", "exec-thread": "branch", "after-exec": "branch"}
     for label, parent in parents.items():
         assert marks[label]["parent_process"] == process(parent), label
 
     # New threads inherit process ancestry, but have their own creating syscall.
-    started_by = {"short": "worker", "spawned": "worker", "branch": "root",
+    started_by = {"short": "worker", "spawned": "worker", "vfork-child": "worker", "branch": "root",
                   "after-leader": "surviving-thread",
                   "grandchild": "branch", "exec-thread": "grandchild", "after-exec": "grandchild"}
     calls = {(r["pid"], r["tid"], r["start_ns"]): r for r in rows}
