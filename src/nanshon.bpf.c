@@ -266,9 +266,12 @@ int enter_call(struct trace_event_raw_sys_enter *ctx)
             record.program_name[0] = '\0';
         bpf_get_current_comm(record.thread_name, sizeof(record.thread_name));
     }
-#pragma unroll
-    for (int i = 0; i < 6; i++)
-        record.args[i] = ctx->args[i];
+    /* Reading the whole field avoids direct loads from a shifted tracepoint
+     * context pointer, which some kernel verifiers reject. */
+    if (BPF_CORE_READ_INTO(&record.args, ctx, args)) {
+        lost(INCOMPLETE);
+        return 0;
+    }
     if (nr == NR_OPENAT) {
         long size = bpf_probe_read_user_str(record.data, sizeof(record.data), (void *)record.args[1]);
         if (size <= 0) {

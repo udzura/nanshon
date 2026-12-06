@@ -11,7 +11,7 @@ make
 sudo ./build/bin/nanshon -p 1234
 ```
 
-`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. The build targets native arm64 and x86-64, with live tests on arm64. Run in the host PID and time namespaces, with the host procfs mounted at `/proc`. Pass a process ID (TGID).
+`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. GitHub Actions runs the live test suite on native x86-64 and arm64 Ubuntu 24.04 runners for each pull request and each push to `main`. Run in the host PID and time namespaces, with the host procfs mounted at `/proc`. Pass a process ID (TGID).
 
 ## Filter and format
 
@@ -58,7 +58,7 @@ Configure the receiver with the OTLP HTTP protocol enabled. Long captures can be
 
 ## Lifecycle and limits
 
-In the default mode, tracing stops when the target process exits. With `-f`, it continues until the last tracked thread of the last tracked process exits. Ctrl-C or SIGTERM stops either mode and leaves the workload running. At shutdown the CLI drains queued records and reports `ring_lost` (ring buffer drops), `state_lost` (failed syscall entry storage), `incomplete` (missing or mismatched exits) and `tree_lost` (failed task registrations). A failed registration can leave a subtree unobserved.
+In the default mode, tracing stops when the target process exits. With `-f`, it continues until the last tracked thread of the last tracked process exits. Ctrl-C or SIGTERM stops either mode and leaves the workload running. At shutdown the CLI drains queued records and reports `ring_lost` (ring buffer drops), `state_lost` (failed syscall entry storage), `incomplete` (unreadable argument registers or missing or mismatched exits) and `tree_lost` (failed task registrations). A failed registration can leave a subtree unobserved.
 
 Attach observes a running system. An existing child can exit or be reparented before discovery. Calls already running at attach or still blocked at detach may be absent. Durations include blocking time. Only the native syscall ABI is decoded. [Tracking algorithm, clock semantics and limits](docs/process-tree.md).
 

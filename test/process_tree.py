@@ -197,6 +197,8 @@ def main():
         check_lineage(filtered, rows, forks_selected=False)
         full, rows = run_tree(workload, ["-f"], follow=True)
         check_lineage(full, rows, forks_selected=True)
+        assert any(r["syscall"] == "gettid" and r["tid"] == full["root"]["tid"] and
+                   r["args"] == [1, 2, 3, 4, 5, 0x123456789abcdef0] for r in rows)
         assert len({m["root"]["trace_id"] for m in (single, filtered, full)}) == 3
         run_tree(workload, ["--follow", "-e", "close", "--failed-only", "--min-duration", "1s"],
                  follow=True, quiet=True)

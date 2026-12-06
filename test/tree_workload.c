@@ -19,7 +19,9 @@ static int start_fd, tail_fd;
 static void mark(const char *label)
 {
     char line[128];
-    int len = snprintf(line, sizeof(line), "%s %d %ld\n", label, getpid(), syscall(SYS_gettid));
+    /* gettid ignores its arguments, so the trace can check all six raw registers. */
+    long tid = syscall(SYS_gettid, 1L, 2L, 3L, 4L, 5L, 0x123456789abcdef0UL);
+    int len = snprintf(line, sizeof(line), "%s %d %ld\n", label, getpid(), tid);
     if (write(STDOUT_FILENO, line, len) != len)
         _exit(2);
 }
