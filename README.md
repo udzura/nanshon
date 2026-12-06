@@ -11,7 +11,7 @@ make
 sudo ./build/bin/nanshon -p 1234
 ```
 
-`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. The build targets native arm64 and x86-64, with live tests on arm64. Run in the host PID and time namespaces, with the host procfs mounted at `/proc`. Pass a process ID (TGID).
+`make` runs `make generate` and `spin build`. Native Linux headers supply syscall numbers, errno names and open flags. The executable embeds the BPF object. Run it on a matching Linux ABI with kernel BTF, syscall tracepoints, libbpf 1.x, glibc 2.36+ and permission to load and attach BPF programs. GitHub Actions runs the live test suite on native x86-64 and arm64 Ubuntu 24.04 runners for each pull request and each push to `main`. Run in the host PID and time namespaces, with the host procfs mounted at `/proc`. Pass a process ID (TGID).
 
 ## Filter and format
 
