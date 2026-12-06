@@ -33,11 +33,14 @@ subprocess.run(cc + ["-x", "c", "-", "-o", "build/abi"], input="\n".join(lines),
                text=True, check=True)
 values = dict(line.split() for line in subprocess.check_output(["build/abi"], text=True).splitlines())
 numbers = ["openat", "read", "write", "exit", "exit_group"]
-Path("build/numbers.h").write_text("".join(
+ticks = os.sysconf("SC_CLK_TCK")
+if 1_000_000_000 % ticks:
+    raise ValueError("unsupported clock tick rate")
+Path("build/numbers.h").write_text(f"#define NS_PER_CLOCK_TICK {1_000_000_000 // ticks}ULL\n" + "".join(
     f"#define NR_{name.upper()} {values['__NR_' + name]}\n" for name in numbers
 ))
 
-ruby = ["module ABI"]
+ruby = ["module ABI", f"  CLOCK_TICKS = {ticks}"]
 for table, keys in [("CALLS", calls), ("ERRORS", errors), ("FLAGS", flags)]:
     ruby.append(f"  {table} = {{")
     for key in keys:

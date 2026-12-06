@@ -83,14 +83,18 @@ def records(*args):
     return rows
 
 
-def check_overflow():
-    # Stop the consumer so the 4 MiB ring cannot hold the whole burst.
-    burst = "import os; print('ready', flush=True); os.read(0, 1)\nfor _ in range(30000): os.getpid()\nos._exit(0)"
+def check_overflow(follow):
+    # Stop the consumer while the root or its orphaned child fills the 4 MiB ring.
+    burst = "import os\nprint('ready', flush=True)\nos.read(0, 1)\n"
+    if follow:
+        burst += "if os.fork(): os._exit(0)\n"
+    burst += "for _ in range(30000): os.getpgid(0)\nos._exit(0)"
+    flags = ["-f"] if follow else []
     with subprocess.Popen([sys.executable, "-c", burst], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as target:
         try:
             assert target.stdout.readline() == b"ready\n"
-            with subprocess.Popen([CLI, "-p", str(target.pid), "-e", "getpid"],
+            with subprocess.Popen([CLI, "-p", str(target.pid), *flags, "-e", "getpgid"],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE) as tracer:
                 try:
                     assert select.select([tracer.stderr], [], [], 10)[0]
@@ -102,7 +106,12 @@ def check_overflow():
                     output, stats = tracer.communicate(timeout=10)
                     assert tracer.returncode == target.returncode == 0, stats
                     dropped = int(re.search(rb"ring_lost=(\d+)", stats)[1])
-                    assert dropped > 0 and len(output.splitlines()) + dropped == 30000
+                    lines = output.splitlines()
+                    assert dropped > 0 and len(lines) + dropped == 30000
+                    if follow:
+                        pid, tid = map(int, re.match(rb"\[(\d+)/(\d+)\] getpgid\(", lines[0]).groups())
+                        assert pid == tid and pid != target.pid
+                    assert b"state_lost=0 incomplete=0 tree_lost=0" in stats
                 finally:
                     if tracer.poll() is None:
                         tracer.kill()
@@ -145,7 +154,8 @@ def main():
     assert re.search(r"getpid\(0x.*\) = \d+ <\d+\.\d{9}>", text)
     trace(interrupt=signal.SIGINT)
     trace(interrupt=signal.SIGTERM)
-    check_overflow()
+    check_overflow(follow=False)
+    check_overflow(follow=True)
     print("nanshon live tests passed")
 
 

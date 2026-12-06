@@ -20,3 +20,4 @@ $(OBJECT): src/nanshon.bpf.c build/numbers.h
 
 test: all
 	sudo python3 test/integration.py
+	sudo python3 test/process_tree.py

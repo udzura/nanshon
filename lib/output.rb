@@ -7,7 +7,7 @@ class Output
     @error = ABI::ERRORS[@errno] || "ERRNO_#{@errno}"
   end
 
-  def text
+  def text(follow)
     result = if @event.noreturn == 1
                "?"
              elsif @errno > 0
@@ -16,18 +16,35 @@ class Output
                @event.ret.to_s
              end
     elapsed = format("%d.%09d", @event.duration_ns / 1_000_000_000, @event.duration_ns % 1_000_000_000)
-    "[#{@event.tid}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
+    who = follow ? "#{@event.pid}/#{@event.tid}" : @event.tid.to_s
+    "[#{who}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
   end
 
-  def json(pid)
+  def json(session)
     result = @event.noreturn == 1 ? "null" : @event.ret.to_s
     error = @errno.zero? ? "null" : %("#{@error}")
-    %({"pid":#{pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
+    start_unix = session.unix_ns(@event.start_ns)
+    %({"trace_id":"#{session.trace_id}","root_pid":#{session.root_pid},"root_start_ticks":#{session.root_start_ticks},) +
+      %("pid":#{@event.pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
       %("start_ns":#{@event.start_ns},"duration_ns":#{@event.duration_ns},) +
+      %("start_unix_ns":#{start_unix},"end_unix_ns":#{start_unix + @event.duration_ns},) +
+      %("process_start_ticks":#{@event.process_start_ticks},"clock_ticks_per_second":#{ABI::CLOCK_TICKS},) +
+      %("thread_start_boottime_ns":#{@event.thread_start_boottime_ns},"parent_process":#{parent_process},"creator":#{creator},) +
       %("args":[#{@args.join(",")}],"ret":#{result},"errno":#{@errno},"errno_name":#{error}#{details}})
   end
 
   private
+
+  def parent_process
+    return "null" if @event.parent_pid.zero?
+    %({"pid":#{@event.parent_pid},"start_ticks":#{@event.parent_start_ticks}})
+  end
+
+  def creator
+    return "null" if @event.creator_tid.zero?
+    start = @event.creator_call_start_ns
+    %({"pid":#{@event.creator_pid},"tid":#{@event.creator_tid},"syscall_start_ns":#{start.zero? ? "null" : start.to_s}})
+  end
 
   # Linux int arguments occupy the low 32 bits of a register.
   def fd
