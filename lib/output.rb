@@ -1,4 +1,6 @@
 class Output
+  attr_reader :name, :args, :errno, :error
+
   def initialize(event)
     @event = event
     @name = ABI::CALLS[event.nr] || "sys_#{event.nr}"
@@ -33,17 +35,8 @@ class Output
       %("args":[#{@args.join(",")}],"ret":#{result},"errno":#{@errno},"errno_name":#{error}#{details}})
   end
 
-  private
-
-  def parent_process
-    return "null" if @event.parent_pid.zero?
-    %({"pid":#{@event.parent_pid},"start_ticks":#{@event.parent_start_ticks}})
-  end
-
-  def creator
-    return "null" if @event.creator_tid.zero?
-    start = @event.creator_call_start_ns
-    %({"pid":#{@event.creator_pid},"tid":#{@event.creator_tid},"syscall_start_ns":#{start.zero? ? "null" : start.to_s}})
+  def captured_bytes
+    @event.data.byteslice(0, @event.captured) if captured?
   end
 
   # Linux int arguments occupy the low 32 bits of a register.
@@ -75,12 +68,25 @@ class Output
     @args[3] & 0xffff
   end
 
+  private
+
+  def parent_process
+    return "null" if @event.parent_pid.zero?
+    %({"pid":#{@event.parent_pid},"start_ticks":#{@event.parent_start_ticks}})
+  end
+
+  def creator
+    return "null" if @event.creator_tid.zero?
+    start = @event.creator_call_start_ns
+    %({"pid":#{@event.creator_pid},"tid":#{@event.creator_tid},"syscall_start_ns":#{start.zero? ? "null" : start.to_s}})
+  end
+
   # Escape bytes individually, including invalid UTF-8 and terminal controls.
   # In JSON a code point in U+0000..U+00FF represents one original byte.
-  def quoted(json)
+  def quoted(bytes, json)
     text = String.new
     text << '"'
-    @event.data.byteslice(0, @event.captured).each_byte do |byte|
+    bytes.each_byte do |byte|
       case byte
       when 10 then text << '\n'
       when 13 then text << '\r'
@@ -100,8 +106,9 @@ class Output
   end
 
   def preview
-    return "0x#{@args[1].to_s(16)}" unless captured?
-    quoted(false) + (@event.truncated == 1 ? "..." : "")
+    bytes = captured_bytes
+    return "0x#{@args[1].to_s(16)}" unless bytes
+    quoted(bytes, false) + (@event.truncated == 1 ? "..." : "")
   end
 
   def arguments
@@ -120,7 +127,8 @@ class Output
   end
 
   def payload(key)
-    data = captured? ? quoted(true) : "null"
+    bytes = captured_bytes
+    data = bytes ? quoted(bytes, true) : "null"
     %(,"#{key}":#{data},"truncated":#{@event.truncated == 1},"unreadable":#{@event.unreadable == 1})
   end
 

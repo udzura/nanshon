@@ -13,7 +13,7 @@ class Tracer
     @stopping = true
   end
 
-  # The same observations feed terminal output, JSON Lines and future exporters.
+  # The same observations feed terminal output, JSON Lines and span exporters.
   def each_syscall
     options = @options
     targets = TraceTargets.new(options.pid)

@@ -1,17 +1,19 @@
 class Options
   HELP = <<~TEXT
-    Usage: nanshon -p PID [-f] [-e NAME,...] [--min-duration TIME] [--failed-only] [--json]
+    Usage: nanshon -p PID [-f] [-e NAME,...] [--min-duration TIME] [--failed-only] [--format FORMAT]
 
     -p, --pid PID          Trace all threads of one running process
     -f, --follow           Include existing descendants and follow future forks and threads
     -e NAME,...            Include named syscalls (also accepts trace=NAME,...)
     --min-duration TIME    Minimum elapsed time, e.g. 500us, 10ms, 1s (default unit ms)
     -Z, --failed-only      Include only kernel error returns
-    --json, --jsonl        Emit one JSON object per completed syscall
+    --json, --jsonl        Emit one nanshon JSON object per completed syscall
+    --otlp-json            Stream OpenTelemetry trace data as OTLP/JSON lines
+    --format FORMAT        Select text (default), json, or otlp-json
     -h, --help             Show this help
   TEXT
 
-  attr_reader :pid, :numbers, :min_us, :failed, :json, :follow
+  attr_reader :pid, :numbers, :min_us, :failed, :format, :follow
 
   def initialize(argv)
     @pid = 0
@@ -19,7 +21,7 @@ class Options
     @min_us = 0
     @failed = false
     @follow = false
-    @json = false
+    @format = nil
     until argv.empty?
       flag = argv.shift
       case flag
@@ -54,13 +56,26 @@ class Options
       when "--failed-only", "-Z"
         @failed = true
       when "--json", "--jsonl"
-        @json = true
+        select_format("json")
+      when "--otlp-json"
+        select_format("otlp-json")
+      when "--format"
+        select_format(argument(argv, flag))
+      when /\A--format=/
+        select_format(flag.delete_prefix("--format="))
       else
         raise "unknown option: #{flag} (see --help)"
       end
     end
+    @format ||= "text"
     raise "expected -p PID (see --help)" if @pid.zero?
     raise "cannot trace nanshon itself" if @pid == Process.pid
+  end
+
+  def select_format(value)
+    raise "unknown output format: #{value}" unless %w[text json otlp-json].include?(value)
+    raise "conflicting output formats: #{@format} and #{value}" if @format && @format != value
+    @format = value
   end
 
   def argument(argv, flag)
