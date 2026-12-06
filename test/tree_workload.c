@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sched.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 #include <unistd.h>
 
 extern char **environ;
-static char *exe;
+static char *exe, *next_exe;
 static int start_fd, tail_fd;
 
 static void mark(const char *label)
@@ -73,8 +74,16 @@ static void *survive_leader(void *unused)
     return NULL;
 }
 
+static int mark_before_clone_returns(void *unused)
+{
+    mark("vfork-child");
+    return 0;
+}
+
 static void *worker(void *unused)
 {
+    if (prctl(PR_SET_NAME, "io-worker", 0, 0, 0))
+        _exit(14);
     pid_t existing = child();
     if (!existing) {
         pid_t grandchild = child();
@@ -105,6 +114,13 @@ static void *worker(void *unused)
     }
     join_process(short_child);
 
+    /* CLONE_VFORK holds the creator in its syscall until this child exits. */
+    static char stack[64 * 1024] __attribute__((aligned(16)));
+    pid_t blocked = clone(mark_before_clone_returns, stack + sizeof(stack), CLONE_VFORK | SIGCHLD, NULL);
+    if (blocked < 0)
+        _exit(13);
+    join_process(blocked);
+
     char *args[] = {exe, "spawned", NULL};
     pid_t spawned;
     if (posix_spawn(&spawned, exe, NULL, NULL, args, environ) != 0)
@@ -117,7 +133,7 @@ static void *worker(void *unused)
 static void *replace_image(void *unused)
 {
     mark("exec-thread");
-    execl(exe, exe, "after-exec", (char *)NULL);
+    execl(next_exe, next_exe, "after-exec", (char *)NULL);
     _exit(7);
 }
 
@@ -130,7 +146,9 @@ int main(int argc, char **argv)
     }
     start_fd = atoi(argv[1]);
     tail_fd = atoi(argv[2]);
-    prctl(PR_SET_NAME, "root ) worker");
+    next_exe = argv[3];
+    if (prctl(PR_SET_NAME, "root ) worker", 0, 0, 0))
+        return 15;
     pthread_t thread;
     if (pthread_create(&thread, NULL, worker, NULL))
         return 8;

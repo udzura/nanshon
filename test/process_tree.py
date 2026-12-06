@@ -10,6 +10,25 @@ import tempfile
 import time
 
 CLI = Path("build/bin/nanshon")
+AFTER_EXEC = "after-exec-日本語-with-a-long-name"
+
+
+def build_workload(directory):
+    workload = Path(directory) / "tree_workload"
+    subprocess.run(["cc", "-pthread", "-O2", "test/tree_workload.c", "-o", workload], check=True)
+    os.link(workload, workload.with_name(AFTER_EXEC))
+    return workload
+
+
+def expected_names(workload, label):
+    if label == "after-exec":
+        basename = AFTER_EXEC.encode()
+        return basename[:31].decode(errors="replace"), basename[:15].decode(errors="replace")
+    if label == "spawned":
+        return workload.name, workload.name
+    if label in {"root", "branch", "grandchild", "exec-thread"}:
+        return workload.name, "root ) worker"
+    return workload.name, "io-worker"
 
 
 def wait_for_bootstrap(stream):
@@ -20,10 +39,10 @@ def wait_for_bootstrap(stream):
         expected.remove(stream.readline().decode().split()[0])
 
 
-def run_tree(workload, flags, *, follow, quiet=False):
+def capture_tree(workload, flags, *, follow, output_format):
     start_r, start_w = os.pipe()
     tail_r, tail_w = os.pipe()
-    root = subprocess.Popen([workload, str(start_r), str(tail_r)],
+    root = subprocess.Popen([workload, str(start_r), str(tail_r), workload.with_name(AFTER_EXEC)],
                             pass_fds=(start_r, tail_r), stdout=subprocess.PIPE, bufsize=0,
                             start_new_session=True)
     os.close(start_r)
@@ -32,7 +51,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
     try:
         wait_for_bootstrap(root.stdout)
         wall_before = time.time_ns()
-        tracer = subprocess.Popen([CLI, "-p", str(root.pid), "--json", *flags],
+        tracer = subprocess.Popen([CLI, "-p", str(root.pid), output_format, *flags],
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert select.select([tracer.stderr], [], [], 10)[0], "attach timed out"
         ready = tracer.stderr.readline()
@@ -58,19 +77,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
             label, pid, tid = line.split()
             marks[label] = (int(pid), int(tid))
         rows = [json.loads(line) for line in output.splitlines()]
-        if quiet:
-            assert not rows
-            return
-        interesting = {r["data"].split()[0]: r for r in rows if r["syscall"] == "write"}
-        expected = set(marks) if follow else {"root", "worker"}
-        assert set(interesting) == expected, (interesting.keys(), expected)
-        for label, row in interesting.items():
-            assert (row["pid"], row["tid"]) == marks[label], (label, row)
-        assert marks["worker"][0] == root.pid and marks["worker"][1] != root.pid
-        assert marks["grandchild"][0] == marks["exec-thread"][0] == marks["after-exec"][0]
-        assert marks["exec-thread"][1] != marks["after-exec"][1]
-        check_session(rows, interesting["root"], wall_before, wall_after)
-        return interesting, rows
+        return marks, rows, wall_before, wall_after
     finally:
         if tracer and tracer.poll() is None:
             tracer.kill()
@@ -84,6 +91,25 @@ def run_tree(workload, flags, *, follow, quiet=False):
         for fd in (start_w, tail_w):
             if fd >= 0:
                 os.close(fd)
+
+
+def run_tree(workload, flags, *, follow, quiet=False):
+    marks, rows, wall_before, wall_after = capture_tree(workload, flags, follow=follow, output_format="--json")
+    if quiet:
+        assert not rows
+        return
+    interesting = {r["data"].split()[0]: r for r in rows if r["syscall"] == "write"}
+    expected = set(marks) if follow else {"root", "worker"}
+    assert set(interesting) == expected, (interesting.keys(), expected)
+    for label, row in interesting.items():
+        assert (row["pid"], row["tid"]) == marks[label], (label, row)
+        assert (row["program_name"], row["thread_name"]) == expected_names(workload, label), (label, row)
+    root_pid = marks["root"][0]
+    assert marks["worker"][0] == root_pid and marks["worker"][1] != root_pid
+    assert marks["grandchild"][0] == marks["exec-thread"][0] == marks["after-exec"][0]
+    assert marks["exec-thread"][1] != marks["after-exec"][1]
+    check_session(rows, interesting["root"], wall_before, wall_after)
+    return interesting, rows
 
 
 def check_session(rows, root, wall_before, wall_after):
@@ -109,13 +135,13 @@ def check_lineage(marks, rows, *, forks_selected):
     assert process("surviving-thread") == process("existing-child")
     parents = {"existing-child": "root", "existing-grandchild": "existing-child",
                "surviving-thread": "root", "after-leader": "existing-child",
-               "short": "worker", "spawned": "worker", "branch": "root",
+               "short": "worker", "spawned": "worker", "vfork-child": "worker", "branch": "root",
                "grandchild": "branch", "exec-thread": "branch", "after-exec": "branch"}
     for label, parent in parents.items():
         assert marks[label]["parent_process"] == process(parent), label
 
     # New threads inherit process ancestry, but have their own creating syscall.
-    started_by = {"short": "worker", "spawned": "worker", "branch": "root",
+    started_by = {"short": "worker", "spawned": "worker", "vfork-child": "worker", "branch": "root",
                   "after-leader": "surviving-thread",
                   "grandchild": "branch", "exec-thread": "grandchild", "after-exec": "grandchild"}
     calls = {(r["pid"], r["tid"], r["start_ns"]): r for r in rows}
@@ -135,7 +161,9 @@ def check_lineage(marks, rows, *, forks_selected):
             assert start is None
     assert process("exec-thread") == process("grandchild") == process("after-exec")
     assert marks["after-exec"]["creator"] == marks["exec-thread"]["creator"]
-    assert any(r["syscall"] == "execve" and r["tid"] == marks["exec-thread"]["tid"] for r in rows)
+    before = marks["exec-thread"]
+    exec_call, = (r for r in rows if r["syscall"] == "execve" and r["tid"] == before["tid"])
+    assert (exec_call["program_name"], exec_call["thread_name"]) == (before["program_name"], before["thread_name"])
     assert {r["pid"] for r in rows} == {r["pid"] for r in marks.values()}
 
 
@@ -163,8 +191,7 @@ def check_collector_exclusion():
 
 def main():
     with tempfile.TemporaryDirectory() as directory:
-        workload = Path(directory) / "tree_workload"
-        subprocess.run(["cc", "-pthread", "-O2", "test/tree_workload.c", "-o", workload], check=True)
+        workload = build_workload(directory)
         single, _ = run_tree(workload, ["-e", "write"], follow=False)
         filtered, rows = run_tree(workload, ["-f", "-e", "write,execve"], follow=True)
         check_lineage(filtered, rows, forks_selected=False)

@@ -13,8 +13,8 @@ class Tracer
     @stopping = true
   end
 
-  # The same observations feed terminal output, JSON Lines and future exporters.
-  def each_syscall
+  # The same observations feed terminal output, JSON Lines and span exporters.
+  def each_syscall(task_names: true)
     options = @options
     targets = TraceTargets.new(options.pid)
     begin
@@ -23,6 +23,7 @@ class Tracer
         bpf.rodata.target_tgid = options.pid
         bpf.rodata.follow_forks = options.follow ? 1 : 0
         bpf.rodata.collector_tgid = Process.pid
+        bpf.rodata.include_task_names = task_names ? 1 : 0
         bpf.rodata.filter_names = options.numbers.empty? ? 0 : 1
         bpf.rodata.min_us = options.min_us
         bpf.rodata.failed_only = options.failed ? 1 : 0

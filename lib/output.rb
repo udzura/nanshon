@@ -1,4 +1,8 @@
+require "json"
+
 class Output
+  attr_reader :name, :args, :errno, :error
+
   def initialize(event)
     @event = event
     @name = ABI::CALLS[event.nr] || "sys_#{event.nr}"
@@ -20,12 +24,20 @@ class Output
     "[#{who}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
   end
 
+  def self.task_name(bytes)
+    raw = bytes.byteslice(0, bytes.index("\0") || bytes.bytesize)
+    return nil if raw.empty?
+    raw.force_encoding("UTF-8").scrub.gsub(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/, "\uFFFD")
+  end
+
   def json(session)
     result = @event.noreturn == 1 ? "null" : @event.ret.to_s
     error = @errno.zero? ? "null" : %("#{@error}")
     start_unix = session.unix_ns(@event.start_ns)
     %({"trace_id":"#{session.trace_id}","root_pid":#{session.root_pid},"root_start_ticks":#{session.root_start_ticks},) +
       %("pid":#{@event.pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
+      %("program_name":#{JSON.generate(Output.task_name(@event.program_name))},) +
+      %("thread_name":#{JSON.generate(Output.task_name(@event.thread_name))},) +
       %("start_ns":#{@event.start_ns},"duration_ns":#{@event.duration_ns},) +
       %("start_unix_ns":#{start_unix},"end_unix_ns":#{start_unix + @event.duration_ns},) +
       %("process_start_ticks":#{@event.process_start_ticks},"clock_ticks_per_second":#{ABI::CLOCK_TICKS},) +
@@ -33,17 +45,8 @@ class Output
       %("args":[#{@args.join(",")}],"ret":#{result},"errno":#{@errno},"errno_name":#{error}#{details}})
   end
 
-  private
-
-  def parent_process
-    return "null" if @event.parent_pid.zero?
-    %({"pid":#{@event.parent_pid},"start_ticks":#{@event.parent_start_ticks}})
-  end
-
-  def creator
-    return "null" if @event.creator_tid.zero?
-    start = @event.creator_call_start_ns
-    %({"pid":#{@event.creator_pid},"tid":#{@event.creator_tid},"syscall_start_ns":#{start.zero? ? "null" : start.to_s}})
+  def captured_bytes
+    @event.data.byteslice(0, @event.captured) if captured?
   end
 
   # Linux int arguments occupy the low 32 bits of a register.
@@ -75,12 +78,25 @@ class Output
     @args[3] & 0xffff
   end
 
+  private
+
+  def parent_process
+    return "null" if @event.parent_pid.zero?
+    %({"pid":#{@event.parent_pid},"start_ticks":#{@event.parent_start_ticks}})
+  end
+
+  def creator
+    return "null" if @event.creator_tid.zero?
+    start = @event.creator_call_start_ns
+    %({"pid":#{@event.creator_pid},"tid":#{@event.creator_tid},"syscall_start_ns":#{start.zero? ? "null" : start.to_s}})
+  end
+
   # Escape bytes individually, including invalid UTF-8 and terminal controls.
   # In JSON a code point in U+0000..U+00FF represents one original byte.
-  def quoted(json)
+  def quoted(bytes, json)
     text = String.new
     text << '"'
-    @event.data.byteslice(0, @event.captured).each_byte do |byte|
+    bytes.each_byte do |byte|
       case byte
       when 10 then text << '\n'
       when 13 then text << '\r'
@@ -100,8 +116,9 @@ class Output
   end
 
   def preview
-    return "0x#{@args[1].to_s(16)}" unless captured?
-    quoted(false) + (@event.truncated == 1 ? "..." : "")
+    bytes = captured_bytes
+    return "0x#{@args[1].to_s(16)}" unless bytes
+    quoted(bytes, false) + (@event.truncated == 1 ? "..." : "")
   end
 
   def arguments
@@ -120,7 +137,8 @@ class Output
   end
 
   def payload(key)
-    data = captured? ? quoted(true) : "null"
+    bytes = captured_bytes
+    data = bytes ? quoted(bytes, true) : "null"
     %(,"#{key}":#{data},"truncated":#{@event.truncated == 1},"unreadable":#{@event.unreadable == 1})
   end
 

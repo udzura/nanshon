@@ -2,6 +2,7 @@ CLANG ?= clang
 MULTIARCH ?= $(shell $(CC) -print-multiarch)
 MELOCORE ?= melocore
 SPIN ?= spin
+SPINEL ?= spinel
 OBJECT = build/nanshon.bpf.o
 
 .PHONY: all generate test
@@ -21,3 +22,6 @@ $(OBJECT): src/nanshon.bpf.c build/numbers.h
 test: all
 	sudo python3 test/integration.py
 	sudo python3 test/process_tree.py
+	sudo python3 -B test/otlp_json.py
+	$(SPINEL) test/otlp_limits.rb -o build/test_otlp_limits
+	build/test_otlp_limits
