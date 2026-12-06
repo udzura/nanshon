@@ -49,6 +49,30 @@ static void join_process(pid_t pid)
         _exit(5);
 }
 
+/* The thread-group leader can exit while another thread still forks. */
+static void *survive_leader(void *unused)
+{
+    for (int i = 0; ; i++) {
+        char line[1024];
+        FILE *stat = fopen("/proc/self/stat", "r");
+        if (!stat || !fgets(line, sizeof(line), stat) || i == 500)
+            _exit(10);
+        fclose(stat);
+        char *comm_end = strrchr(line, ')');
+        if (comm_end && comm_end[2] == 'Z')
+            break;
+        usleep(10000);
+    }
+    mark("surviving-thread");
+    pid_t pid = child();
+    if (!pid) {
+        mark("after-leader");
+        _exit(0);
+    }
+    join_process(pid);
+    return NULL;
+}
+
 static void *worker(void *unused)
 {
     pid_t existing = child();
@@ -60,11 +84,15 @@ static void *worker(void *unused)
             mark("existing-grandchild");
             _exit(0);
         }
+        pthread_t survivor;
+        if (pthread_create(&survivor, NULL, survive_leader, NULL))
+            _exit(11);
         mark("ready-existing-child");
         await_eof(start_fd);
         mark("existing-child");
         join_process(grandchild);
-        _exit(0);
+        syscall(SYS_exit, 0);
+        _exit(12);
     }
     mark("ready-worker");
     await_eof(start_fd);

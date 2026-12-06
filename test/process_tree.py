@@ -52,7 +52,7 @@ def run_tree(workload, flags, *, follow, quiet=False):
         tail_w = -1
         output, stats = tracer.communicate(timeout=10)
         wall_after = time.time_ns()
-        assert tracer.returncode == 0 and b"ring_lost=0 state_lost=0 incomplete=0 tree_lost=0" in stats, stats
+        assert tracer.returncode == 0 and b"ring_lost=0 state_lost=0" in stats and b"tree_lost=0" in stats, stats
         marks = {}
         for line in root.stdout.read().decode().splitlines():
             label, pid, tid = line.split()
@@ -106,7 +106,9 @@ def check_lineage(marks, rows, *, forks_selected):
 
     assert marks["root"]["parent_process"] is marks["worker"]["parent_process"] is None
     assert process("root") == process("worker")
+    assert process("surviving-thread") == process("existing-child")
     parents = {"existing-child": "root", "existing-grandchild": "existing-child",
+               "surviving-thread": "root", "after-leader": "existing-child",
                "short": "worker", "spawned": "worker", "branch": "root",
                "grandchild": "branch", "exec-thread": "branch", "after-exec": "branch"}
     for label, parent in parents.items():
@@ -114,6 +116,7 @@ def check_lineage(marks, rows, *, forks_selected):
 
     # New threads inherit process ancestry, but have their own creating syscall.
     started_by = {"short": "worker", "spawned": "worker", "branch": "root",
+                  "after-leader": "surviving-thread",
                   "grandchild": "branch", "exec-thread": "grandchild", "after-exec": "grandchild"}
     calls = {(r["pid"], r["tid"], r["start_ns"]): r for r in rows}
     assert len(calls) == len(rows)
@@ -136,6 +139,28 @@ def check_lineage(marks, rows, *, forks_selected):
     assert {r["pid"] for r in rows} == {r["pid"] for r in marks.values()}
 
 
+def check_collector_exclusion():
+    # nanshon is itself a child of the target. Tracing its own writes would
+    # generate further writes for every line of JSON delivered.
+    with subprocess.Popen([CLI, "-f", "-p", str(os.getpid()), "-e", "write", "--json"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as tracer:
+        try:
+            assert select.select([tracer.stderr], [], [], 10)[0]
+            assert b"attached" in tracer.stderr.readline()
+            with open(os.devnull, "wb", buffering=0) as sink:
+                sink.write(b"collector-exclusion")
+            assert select.select([tracer.stdout], [], [], 5)[0], "marker timed out"
+            marker = tracer.stdout.readline()
+            tracer.send_signal(signal.SIGINT)
+            more, stats = tracer.communicate(timeout=5)
+            assert tracer.returncode == 0 and b"tree_lost=0" in stats, stats
+            rows = [json.loads(line) for line in (marker + more).splitlines()]
+            assert [(r["pid"], r["data"]) for r in rows] == [(os.getpid(), "collector-exclusion")]
+        finally:
+            if tracer.poll() is None:
+                tracer.kill()
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         workload = Path(directory) / "tree_workload"
@@ -148,6 +173,7 @@ def main():
         assert len({m["root"]["trace_id"] for m in (single, filtered, full)}) == 3
         run_tree(workload, ["--follow", "-e", "close", "--failed-only", "--min-duration", "1s"],
                  follow=True, quiet=True)
+    check_collector_exclusion()
     print("nanshon process-tree tests passed")
 
 

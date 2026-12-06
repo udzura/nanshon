@@ -22,6 +22,20 @@ class SeedProcess
     @origin = origin
   end
 
+  def self.stat_fields(pid)
+    # comm (field 2) can contain spaces, newlines and closing parentheses.
+    stat = File.read("/proc/#{pid}/stat")
+    stat[(stat.rindex(")") + 2)..-1].split
+  end
+
+  def self.parent_pid(pid)
+    stat_fields(pid)[1].to_i
+  rescue SystemCallError => e
+    # A system-wide procfs scan can encounter vanished or hidden processes.
+    raise unless [1, 2, 3, 13].include?(e.errno)
+    nil
+  end
+
   def self.pin(pid, parent)
     fd = Linux.pidfd_open(pid, 0)
     if fd < 0
@@ -32,9 +46,7 @@ class SeedProcess
 
     keep = false
     begin
-      # comm (field 2) can contain spaces, newlines and closing parentheses.
-      stat = File.read("/proc/#{pid}/stat")
-      fields = stat[(stat.rindex(")") + 2)..-1].split
+      fields = stat_fields(pid)
       return nil if parent && fields[1].to_i != parent.pid
       origin = Nanshon::TaskOrigin.new(start_ticks: fields[19].to_i,
         parent_pid: parent ? parent.pid : 0,
@@ -58,17 +70,11 @@ class SeedProcess
     Linux.ready_count(pollfd, 1) > 0
   end
 
-  def child_pids
-    children = []
-    Dir.glob("/proc/#{@pid}/task/[0-9]*").each do |thread|
-      begin
-        File.read("#{thread}/children").split.each { |id| children << id.to_i }
-      rescue SystemCallError => e
-        raise unless e.errno == 2 || e.errno == 3
-        # A thread can exit between listing its directory and reading it.
-      end
-    end
-    children
+  def enroll(seeds)
+    return if exited?
+    seeds[@pid] = @origin
+    # The last task may have run its exit hook just before this map update.
+    seeds.delete(@pid) if exited?
   end
 
   def close
@@ -89,28 +95,9 @@ class TraceTargets
   end
 
   def enroll(maps, follow)
-    if follow && !File.file?("/proc/self/task/#{Process.pid}/children")
-      raise "--follow needs procfs task children (CONFIG_PROC_CHILDREN)"
-    end
     maps.active[0] = 2 # DISCOVERING
-    maps.seeds[@root.pid] = @root.origin
-    if follow
-      seen = {@root.pid => true, Process.pid => true}
-      index = 0
-      while index < @seeds.size && !yield
-        parent = @seeds[index]
-        index += 1
-        parent.child_pids.each do |pid|
-          break if yield
-          next if seen.key?(pid)
-          child = SeedProcess.pin(pid, parent)
-          next unless child
-          @seeds << child
-          seen[pid] = true
-          maps.seeds[pid] = child.origin
-        end
-      end
-    end
+    @root.enroll(maps.seeds)
+    discover(maps.seeds) { yield } if follow
     @remaining = @seeds.size
     @pollfds = IO::Buffer.new(8 * @remaining)
     @seeds.each_with_index do |seed, index|
@@ -134,5 +121,31 @@ class TraceTargets
 
   def close
     @seeds.each { |seed| seed.close }
+  end
+
+  private
+
+  # Every group at this depth is enrolled before the scan. Its subsequent
+  # forks are covered in BPF, including those from a non-leader thread.
+  def discover(seed_map)
+    seen = {@root.pid => true, Process.pid => true}
+    parents = {@root.pid => @root}
+    until parents.empty?
+      children = {}
+      Dir.glob("/proc/[0-9]*").each do |path|
+        return if yield
+        pid = File.basename(path).to_i
+        next if seen.key?(pid)
+        parent = parents[SeedProcess.parent_pid(pid)]
+        next unless parent
+        child = SeedProcess.pin(pid, parent)
+        next unless child
+        @seeds << child
+        seen[pid] = true
+        child.enroll(seed_map)
+        children[pid] = child
+      end
+      parents = children
+    end
   end
 end
