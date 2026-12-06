@@ -52,7 +52,10 @@ def trace(*args, interrupt=None):
                 try:
                     assert select.select([tracer.stderr], [], [], 10)[0], "attach timed out"
                     ready = tracer.stderr.readline()
-                    assert "attached" in ready, ready
+                    if "attached" not in ready:
+                        target.stdin.close()
+                        _, diagnostics = tracer.communicate(timeout=10)
+                        raise AssertionError(ready + diagnostics)
                     if interrupt:
                         tracer.send_signal(interrupt)
                     else:

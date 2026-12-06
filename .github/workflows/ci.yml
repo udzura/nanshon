@@ -39,9 +39,9 @@ jobs:
             build-essential clang curl libbpf-dev libelf-dev libssl-dev \
             linux-libc-dev pkg-config python3 ruby xz-utils zlib1g-dev
 
-      - name: Cache Spinel toolchain
+      - name: Restore Spinel toolchain
         id: spinel-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/opt/spinel-${{ env.SPINEL_VERSION }}
           key: spinel-${{ matrix.runner }}-${{ env.SPINEL_VERSION }}-${{ env.SPINEL_SHA256 }}
@@ -56,6 +56,13 @@ jobs:
           echo "$SPINEL_SHA256  $archive" | sha256sum --check
           tar -xf "$archive"
           make -C "spinel-$SPINEL_VERSION" -j2 install PREFIX="$HOME/.local/opt/spinel-$SPINEL_VERSION"
+
+      - name: Save the built Spinel toolchain
+        if: steps.spinel-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/opt/spinel-${{ env.SPINEL_VERSION }}
+          key: ${{ steps.spinel-cache.outputs.cache-primary-key }}
 
       - name: Add Spinel to PATH
         run: echo "$HOME/.local/opt/spinel-$SPINEL_VERSION/bin" >> "$GITHUB_PATH"
