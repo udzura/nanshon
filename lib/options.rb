@@ -1,8 +1,9 @@
 class Options
   HELP = <<~TEXT
-    Usage: nanshon -p PID [-e NAME,...] [--min-duration TIME] [--failed-only] [--json]
+    Usage: nanshon -p PID [-f] [-e NAME,...] [--min-duration TIME] [--failed-only] [--json]
 
     -p, --pid PID          Trace all threads of one running process
+    -f, --follow           Include existing descendants and follow future forks and threads
     -e NAME,...            Include named syscalls (also accepts trace=NAME,...)
     --min-duration TIME    Minimum elapsed time, e.g. 500us, 10ms, 1s (default unit ms)
     -Z, --failed-only      Include only kernel error returns
@@ -10,13 +11,14 @@ class Options
     -h, --help             Show this help
   TEXT
 
-  attr_reader :pid, :numbers, :min_us, :failed, :json
+  attr_reader :pid, :numbers, :min_us, :failed, :json, :follow
 
   def initialize(argv)
     @pid = 0
     @numbers = []
     @min_us = 0
     @failed = false
+    @follow = false
     @json = false
     until argv.empty?
       flag = argv.shift
@@ -31,6 +33,8 @@ class Options
           raise "invalid PID: #{value}"
         end
         @pid = value.to_i
+      when "-f", "--follow", "--follow-forks"
+        @follow = true
       when "-e"
         names = argument(argv, flag).delete_prefix("trace=")
         raise "expected syscall names" if names.empty?

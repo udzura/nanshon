@@ -1,5 +1,5 @@
 [objects.nanshon]
-skip_maps = ["inflight"]
+skip_maps = ["inflight", "members"]
 
 [objects.nanshon.ring_buffers]
 events = "syscall_record"

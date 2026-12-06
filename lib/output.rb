@@ -7,7 +7,7 @@ class Output
     @error = ABI::ERRORS[@errno] || "ERRNO_#{@errno}"
   end
 
-  def text
+  def text(follow)
     result = if @event.noreturn == 1
                "?"
              elsif @errno > 0
@@ -16,13 +16,14 @@ class Output
                @event.ret.to_s
              end
     elapsed = format("%d.%09d", @event.duration_ns / 1_000_000_000, @event.duration_ns % 1_000_000_000)
-    "[#{@event.tid}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
+    who = follow ? "#{@event.pid}/#{@event.tid}" : @event.tid.to_s
+    "[#{who}] #{@name}(#{arguments}) = #{result} <#{elapsed}>"
   end
 
-  def json(pid)
+  def json
     result = @event.noreturn == 1 ? "null" : @event.ret.to_s
     error = @errno.zero? ? "null" : %("#{@error}")
-    %({"pid":#{pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
+    %({"pid":#{@event.pid},"tid":#{@event.tid},"syscall":"#{@name}","nr":#{@event.nr},) +
       %("start_ns":#{@event.start_ns},"duration_ns":#{@event.duration_ns},) +
       %("args":[#{@args.join(",")}],"ret":#{result},"errno":#{@errno},"errno_name":#{error}#{details}})
   end
